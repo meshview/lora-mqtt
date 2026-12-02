@@ -210,6 +210,46 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// A WebSocket server played here, up to the client's CONNECT: the
+    /// handshake checked, and the CONNECT in a masked binary frame.
+    async fn websocket_server(listener: TcpListener, port: u16) -> tokio::net::TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with("GET /mqtt HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("Host: localhost:{port}\r\n")));
+        assert!(request.contains("Sec-WebSocket-Protocol: mqtt\r\n"));
+        let key = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap();
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            websocket::accept(key)
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 0x82);
+        assert_eq!(head[1] & 0x80, 0x80);
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask).await.unwrap();
+        let mut connect = vec![0u8; usize::from(head[1] & 0x7f)];
+        stream.read_exact(&mut connect).await.unwrap();
+        let connect: Vec<u8> = connect
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(&connect[..2], &[0x10, connect.len() as u8 - 2]);
+        stream
+    }
+
     /// MQTT over a WebSocket, with a server played here: the handshake, the
     /// client's frames masked, a ping answered, and a packet across frames.
     #[tokio::test]
@@ -217,41 +257,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            let request = String::from_utf8(request).unwrap();
-            assert!(request.starts_with("GET /mqtt HTTP/1.1\r\n"), "{request}");
-            assert!(request.contains(&format!("Host: localhost:{port}\r\n")));
-            assert!(request.contains("Sec-WebSocket-Protocol: mqtt\r\n"));
-            let key = request
-                .lines()
-                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
-                .unwrap();
-            let answer = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
-                 Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                websocket::accept(key)
-            );
-            stream.write_all(answer.as_bytes()).await.unwrap();
-
-            // A masked binary frame, the CONNECT in it.
-            let mut head = [0u8; 2];
-            stream.read_exact(&mut head).await.unwrap();
-            assert_eq!(head[0], 0x82);
-            assert_eq!(head[1] & 0x80, 0x80);
-            let mut mask = [0u8; 4];
-            stream.read_exact(&mut mask).await.unwrap();
-            let mut connect = vec![0u8; usize::from(head[1] & 0x7f)];
-            stream.read_exact(&mut connect).await.unwrap();
-            let connect: Vec<u8> = connect
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ mask[i % 4])
-                .collect();
-            assert_eq!(&connect[..2], &[0x10, connect.len() as u8 - 2]);
+            let mut stream = websocket_server(listener, port).await;
 
             // The CONNACK; a ping; a PUBLISH in two frames.
             let mut frames = vec![0x82, 4, 0x20, 2, 0, 0, 0x89, 1, b'p'];
@@ -280,6 +286,31 @@ mod tests {
         );
         let _ = tokio::time::timeout(std::time::Duration::from_millis(200), client.next()).await;
         server.await.unwrap();
+    }
+
+    /// A broker's DISCONNECT and the WebSocket's close in the same read: the
+    /// reason in the DISCONNECT is the one told, not the close.
+    #[tokio::test]
+    async fn a_disconnect_is_told_before_the_close_after_it() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut stream = websocket_server(listener, port).await;
+            // The CONNACK, a DISCONNECT for a session taken over, the close.
+            let mut frames = vec![0x82, 5, 0x20, 3, 0, 0, 0];
+            frames.extend([0x82, 4, 0xe0, 2, 0x8e, 0]);
+            frames.extend([0x88, 2, 0x03, 0xe8]);
+            stream.write_all(&frames).await.unwrap();
+            stream
+        });
+
+        let broker = Broker::new("localhost", port).websocket("/mqtt");
+        let mut client = connect(&broker, &Options::new("ws")).await.unwrap();
+        let _stream = server.await.unwrap();
+        assert_eq!(
+            client.next().await.unwrap_err().to_string(),
+            "the broker disconnected: session taken over (0x8e)"
+        );
     }
 
     #[test]

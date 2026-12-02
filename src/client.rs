@@ -56,6 +56,10 @@ pub struct Client {
     websocket: Option<(Frames, Random)>,
     /// What was read and is not yet out of its WebSocket frames.
     raw: Vec<u8>,
+    /// How the WebSocket ended, kept until the packets read before the end
+    /// are taken: a broker's DISCONNECT, with its reason, comes just before
+    /// the close, often in the same read.
+    ended: Option<Error>,
     /// MQTT's bytes, read and not yet made into packets.
     mqtt: Vec<u8>,
     /// What is left of a packet too large, to be skipped.
@@ -113,6 +117,7 @@ impl Client {
             max_packet: usize::try_from(options.max_packet).unwrap_or(usize::MAX),
             websocket: websocket.then(|| (Frames::default(), Random::new())),
             raw: Vec::new(),
+            ended: None,
             mqtt: Vec::new(),
             skip: 0,
             out: Vec::new(),
@@ -299,6 +304,9 @@ impl Client {
             if let Some(packet) = self.take_packet()? {
                 return Ok(packet);
             }
+            if let Some(error) = self.ended.take() {
+                return Err(error);
+            }
             let deadline = if self.connected && !self.keep_alive.is_zero() {
                 // A ping halfway through the keep-alive, so that the broker
                 // hears from the client in time even if it is slow to; and the
@@ -331,10 +339,11 @@ impl Client {
                     self.heard_at = Instant::now();
                     if let Some((frames, random)) = &mut self.websocket {
                         let mut pongs = Vec::new();
-                        frames.read(&mut self.raw, &mut self.mqtt, &mut pongs)?;
+                        let read = frames.read(&mut self.raw, &mut self.mqtt, &mut pongs);
                         for payload in pongs {
                             self.out.extend(websocket::pong(&payload, random));
                         }
+                        self.ended = read.err();
                     }
                 }
                 pushed = push(&mut self.writer, &self.out), if !self.out.is_empty() || self.unflushed => {
