@@ -9,15 +9,16 @@ It does what that takes and no more:
 - over TCP or a WebSocket, with or without TLS (rustls);
 - subscribing at QoS 0, and reading what the broker sends at any QoS,
   acknowledged;
-- publishing at QoS 0;
+- publishing at QoS 0, with a last will for when the client is gone without
+  a word, so that an observer can be told offline;
 - keeping the connection alive, and telling when the broker goes silent;
 - reaching the broker at whichever of its addresses answers first, IPv6 before
   IPv4, as Happy Eyeballs does (RFC 8305).
 
 What is not here, on purpose: sessions kept across connections, messages sent
-again, QoS 1 or 2 going out, wills, MQTT 5's extended authentication. A mesh
-loses packets all the time, and a listener
-that loses a few while reconnecting is no worse for it. Reconnecting is the
+again, QoS 1 or 2 going out, MQTT 5's extended authentication. A mesh loses
+packets all the time, and a listener or an observer that loses a few while
+reconnecting is no worse for it. Reconnecting is the
 caller's, as is how long to wait before it.
 
 Its dependencies are Tokio and, with the `tls` feature (on by default), rustls
@@ -57,6 +58,13 @@ and its roots; rustls is re-exported as `lora_mqtt::rustls`:
 let broker = Broker::new("mqtt.example.org", 443)
     .tls(Arc::new(config))
     .websocket("/mqtt");
+```
+
+A last will is what the broker publishes for the client when its connection
+drops without a DISCONNECT, as an observer's status going offline:
+
+```rust
+options.will = Some(Will::new("meshcore/XXX/KEY/status", r#"{"status":"offline"}"#).retained());
 ```
 
 Some brokers only speak MQTT 3.1.1 and refuse MQTT 5, which is the default;

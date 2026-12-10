@@ -90,7 +90,7 @@ fn packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// CONNECT: a clean session, with no will.
+/// CONNECT: a clean session, with the will if there is one, at QoS 0.
 pub(crate) fn connect(options: &Options) -> Vec<u8> {
     let mut body = Vec::with_capacity(64);
     string(b"MQTT", &mut body);
@@ -111,6 +111,9 @@ pub(crate) fn connect(options: &Options) -> Vec<u8> {
     if password.is_some() {
         flags |= 0x40;
     }
+    if let Some(will) = &options.will {
+        flags |= 0x04 | if will.retain { 0x20 } else { 0 };
+    }
     body.push(flags);
     let keep_alive = u16::try_from(options.keep_alive.as_secs()).unwrap_or(u16::MAX);
     body.extend(keep_alive.to_be_bytes());
@@ -121,6 +124,14 @@ pub(crate) fn connect(options: &Options) -> Vec<u8> {
         body.extend(options.max_packet.to_be_bytes());
     }
     string(options.client_id.as_bytes(), &mut body);
+    if let Some(will) = &options.will {
+        if options.version == Version::V5 {
+            // No will properties.
+            body.push(0);
+        }
+        string(will.topic.as_bytes(), &mut body);
+        string(&will.payload, &mut body);
+    }
     if let Some(user) = user {
         string(user.as_bytes(), &mut body);
     }
@@ -477,6 +488,38 @@ mod tests {
         // A password alone is allowed.
         options.password = Some("pw".into());
         assert_eq!(connect(&options)[9], 0x42);
+    }
+
+    #[test]
+    fn a_will_goes_after_the_client_id_and_before_the_user() {
+        let mut v311 = options(Version::V311);
+        v311.username = Some("u".into());
+        v311.will = Some(crate::Will::new("s", "off").retained());
+        assert_eq!(
+            connect(&v311),
+            [
+                &[0x10, 25, 0, 4][..],
+                b"MQTT",
+                &[4, 0xa6, 0, 60, 0, 2],
+                b"me",
+                &[0, 1],
+                b"s",
+                &[0, 3],
+                b"off",
+                &[0, 1],
+                b"u"
+            ]
+            .concat()
+        );
+        // In MQTT 5, its properties, none, before its topic; not retained.
+        let mut v5 = options(Version::V5);
+        v5.will = Some(crate::Will::new("s", "off"));
+        let packet = connect(&v5);
+        assert_eq!(packet[9], 0x06);
+        assert_eq!(
+            &packet[18..],
+            &[0, 2, b'm', b'e', 0, 0, 1, b's', 0, 3, b'o', b'f', b'f']
+        );
     }
 
     #[test]

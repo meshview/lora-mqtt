@@ -7,7 +7,8 @@
 //! It does what that takes and no more: it connects with a clean session, in
 //! MQTT 3.1.1 or MQTT 5, over TCP or a WebSocket, with or without TLS;
 //! subscribes at QoS 0; reads what the broker sends, at any QoS, and
-//! acknowledges it; publishes at QoS 0; and keeps the connection alive.
+//! acknowledges it; publishes at QoS 0, with a last will if asked for; and
+//! keeps the connection alive.
 //! Nothing is kept for a session, nothing is sent again: what is lost is lost,
 //! as a mesh loses it. Reconnecting is the caller's, as is how long to wait
 //! before it.
@@ -88,6 +89,9 @@ pub struct Options {
     /// How long reaching the broker may take, and then its answer to
     /// CONNECT, each; 30 seconds by default.
     pub connect_timeout: Duration,
+    /// What the broker publishes for the client when it goes without saying
+    /// goodbye; none by default.
+    pub will: Option<Will>,
 }
 
 impl Options {
@@ -101,7 +105,39 @@ impl Options {
             keep_alive: Duration::from_secs(60),
             max_packet: 256 * 1024,
             connect_timeout: Duration::from_secs(30),
+            will: None,
         }
+    }
+}
+
+/// A last will: a message the broker publishes, at QoS 0, when the client
+/// is gone without a DISCONNECT, as when its connection drops or it goes
+/// silent. A client that disconnects leaves it unsaid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Will {
+    pub topic: String,
+    pub payload: Vec<u8>,
+    /// Whether the broker keeps it for those who subscribe later.
+    pub retain: bool,
+}
+
+impl Will {
+    /// Not retained, unless told otherwise.
+    #[must_use]
+    pub fn new(topic: impl Into<String>, payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            topic: topic.into(),
+            payload: payload.into(),
+            retain: false,
+        }
+    }
+
+    /// Retained by the broker.
+    #[must_use]
+    pub fn retained(mut self) -> Self {
+        self.retain = true;
+        self
     }
 }
 
