@@ -202,6 +202,44 @@ async fn it_pings_and_gives_up_on_a_silent_broker() {
 }
 
 #[tokio::test]
+async fn it_pings_a_quiet_broker_however_much_it_publishes() {
+    let (listener, broker, mut options) = listening(Version::V311).await;
+    options.keep_alive = Duration::from_secs(1);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = accept(&listener, &packet(0x20, &[0, 0])).await;
+        // Publishes at QoS 0, which want no answer; pings, answered.
+        let mut pings = 0;
+        loop {
+            let (first, _) = read(&mut stream).await;
+            if first == 0xc0 {
+                pings += 1;
+                stream.write_all(&[0xd0, 0]).await.unwrap();
+            }
+            if pings == 3 {
+                // Kept open: the client goes on publishing.
+                return stream;
+            }
+        }
+    });
+    let mut client = lora_mqtt::connect(&broker, &options).await.unwrap();
+    // Faster than half the keep-alive, for longer than half as long again.
+    let mut every = tokio::time::interval(Duration::from_millis(200));
+    let until = tokio::time::Instant::now() + Duration::from_millis(2500);
+    loop {
+        tokio::select! {
+            event = client.next() => panic!("{event:?}"),
+            _ = every.tick() => {
+                if tokio::time::Instant::now() >= until {
+                    break;
+                }
+                client.publish("busy", b"x", false).unwrap();
+            }
+        }
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn it_can_be_cancelled_while_reading_and_loses_nothing() {
     let (listener, broker, options) = listening(Version::V5).await;
     tokio::spawn(async move {

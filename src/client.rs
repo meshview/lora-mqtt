@@ -69,6 +69,9 @@ pub struct Client {
     unflushed: bool,
     sent_at: Instant,
     heard_at: Instant,
+    /// When the last ping went, so that a quiet broker is pinged once, not
+    /// over and over, while it is waited for.
+    pinged_at: Instant,
     connected: bool,
     last_id: u16,
     /// The subscriptions not yet answered, by packet id.
@@ -124,6 +127,7 @@ impl Client {
             unflushed: false,
             sent_at: now,
             heard_at: now,
+            pinged_at: now,
             connected: false,
             last_id: 0,
             subscribing: HashMap::new(),
@@ -224,7 +228,8 @@ impl Client {
     /// # Errors
     ///
     /// When the connection is lost, the broker goes silent for half as long
-    /// again as its keep-alive, or it disconnects. The client is of no more
+    /// again as its keep-alive (it is pinged meanwhile, however much is
+    /// published), or it disconnects. The client is of no more
     /// use then: connect again.
     pub async fn next(&mut self) -> Result<Event, Error> {
         loop {
@@ -311,7 +316,12 @@ impl Client {
                 // A ping halfway through the keep-alive, so that the broker
                 // hears from the client in time even if it is slow to; and the
                 // broker given up for gone if silent half as long again as it.
-                let ping_at = self.sent_at + self.keep_alive / 2;
+                // A client that publishes all the time hears nothing back at
+                // QoS 0, so it pings too when the broker has said nothing for
+                // that long, and no ping went since: its answer says the
+                // broker is there.
+                let quiet = self.heard_at.max(self.pinged_at);
+                let ping_at = self.sent_at.min(quiet) + self.keep_alive / 2;
                 let silent_at = self.heard_at + self.keep_alive * 3 / 2;
                 let now = Instant::now();
                 if now >= silent_at {
@@ -319,6 +329,7 @@ impl Client {
                 }
                 if now >= ping_at {
                     self.queue(&codec::PINGREQ);
+                    self.pinged_at = now;
                     continue;
                 }
                 Some(ping_at.min(silent_at))
