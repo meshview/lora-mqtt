@@ -2,7 +2,7 @@
 name = "lora-mqtt"
 description = "A minimal MQTT 3.1.1 and 5 client for listening to LoRa meshes (Meshtastic, MeshCore) through their brokers"
 readme = "README.md"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 # The oldest Rust that edition 2024 allows, which it is tested with.
 rust-version = "1.85"
